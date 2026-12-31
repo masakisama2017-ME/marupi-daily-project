@@ -2,7 +2,7 @@ name: Marupi Daily Digest
 
 on:
   schedule:
-    # 毎日 JST 21:00（UTC 12:00）に実行
+    # 毎日 JST 20:00（UTC 11:00）に実行
     # ※GitHub Actionsのcronは数分〜十数分ほど遅延することがあります
     - cron: "0 12 * * *"
   workflow_dispatch: # GitHub画面の「Run workflow」ボタンから手動実行可能
