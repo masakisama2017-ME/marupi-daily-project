@@ -30,7 +30,7 @@ TARGET_CONFIG = {
     "news_query": os.getenv("NEWS_QUERY", '"まるぴ" when:1d'),
 }
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 logging.basicConfig(
     level=logging.INFO,
