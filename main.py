@@ -59,6 +59,15 @@ def fmt_jst(dt: datetime) -> str:
     return dt.astimezone(JST).strftime("%m/%d %H:%M")
 
 
+def extract_dataset_id(run: Any) -> str | None:
+    """ApifyのRun返り値（dict / Runオブジェクト両対応）からdataset IDを取得する。"""
+    if not run:
+        return None
+    if isinstance(run, dict):
+        return run.get("defaultDatasetId") or run.get("default_dataset_id")
+    return getattr(run, "default_dataset_id", None) or getattr(run, "defaultDatasetId", None)
+
+
 def resolve_redirect_url(url: str) -> str:
     """Gemini Grounding の中継URLを実記事URLへ解決する（失敗時は元URLを返す）。"""
     if not url or "grounding-api-redirect" not in url:
@@ -302,11 +311,13 @@ def fetch_instagram(since_utc: datetime) -> list[dict[str, str]]:
         "resultsLimit": 5,
     }
     run = client.actor("apify/instagram-scraper").call(run_input=run_input)
-    if not run:
+    dataset_id = extract_dataset_id(run)
+    if not dataset_id:
+        logger.warning("Instagram: dataset IDが取得できませんでした。")
         return []
 
     items: list[dict[str, str]] = []
-    for post in client.dataset(run["defaultDatasetId"]).iterate_items():
+    for post in client.dataset(dataset_id).iterate_items():
         published = parse_dt_utc(post.get("timestamp"))
         if published and published >= since_utc:
             post_type = post.get("type", "Post")
@@ -345,11 +356,13 @@ def fetch_tiktok(since_utc: datetime) -> list[dict[str, str]]:
         "shouldDownloadSlideshowImages": False,
     }
     run = client.actor("clockworks/tiktok-profile-scraper").call(run_input=run_input)
-    if not run:
+    dataset_id = extract_dataset_id(run)
+    if not dataset_id:
+        logger.warning("TikTok: dataset IDが取得できませんでした。")
         return []
 
     items: list[dict[str, str]] = []
-    for post in client.dataset(run["defaultDatasetId"]).iterate_items():
+    for post in client.dataset(dataset_id).iterate_items():
         published = parse_dt_utc(post.get("createTimeISO") or post.get("createTime"))
         if published and published >= since_utc:
             items.append(
@@ -364,7 +377,6 @@ def fetch_tiktok(since_utc: datetime) -> list[dict[str, str]]:
 
     logger.info("TikTok: %d件取得", len(items))
     return items
-
 
 # ==========================================
 # 7. Geminiによるノイズ除去・重複統合・整形
