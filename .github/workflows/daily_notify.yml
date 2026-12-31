@@ -2,10 +2,11 @@ name: Marupi Daily Digest
 
 on:
   schedule:
-    # 毎日 JST 20:00（UTC 11:00）に実行
-    # ※GitHub Actionsのcronは数分〜十数分ほど遅延することがあります
-    - cron: "0 12 * * *"
-  workflow_dispatch: # GitHub画面の「Run workflow」ボタンから手動実行可能
+    # 毎日 JST 08:00（UTC 23:00）
+    - cron: "0 23 * * *"
+    # 毎日 JST 20:00（UTC 11:00）
+    - cron: "0 11 * * *"
+  workflow_dispatch:
 
 jobs:
   notify:
@@ -31,13 +32,13 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-          # --- 任意（未設定の媒体は自動スキップ） ---
+          # --- 任意 ---
           X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
           X_USER_ID: ${{ secrets.X_USER_ID }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           # --- 動作カスタマイズ ---
-          LOOKBACK_HOURS: "24"
-          SEND_IF_EMPTY: "true" # 更新0件の日も通知したい場合は "true"、無通知なら "false"
+          LOOKBACK_HOURS: "13"
+          SEND_IF_EMPTY: "true" # 更新0件の回を無通知にしたい場合は "false"
           GEMINI_MODEL: "gemini-helium"
           ENABLE_GEMINI_SEARCH: "true"
         run: python main.py
