@@ -18,19 +18,20 @@ from google.genai import types
 JST = timezone(timedelta(hours=9))
 LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "24"))
 SEND_IF_EMPTY = os.getenv("SEND_IF_EMPTY", "false").lower() == "true"
+ENABLE_GEMINI_SEARCH = os.getenv("ENABLE_GEMINI_SEARCH", "true").lower() == "true"
 
 TARGET_CONFIG = {
     "name": "まるぴ（ゼロイチファミリア所属）",
     "youtube_channel_id": os.getenv("YOUTUBE_CHANNEL_ID", "UCqxBM_bCWuYIm13ZLN1eCBQ"),
     "x_username": os.getenv("X_USERNAME", "marupi_8989"),
-    "x_user_id": os.getenv("X_USER_ID", ""), # 設定しておくと毎回ID解決のAPI消費を省ける
+    "x_user_id": os.getenv("X_USER_ID", ""),
     "instagram_username": os.getenv("INSTAGRAM_USERNAME", "marupi_8989"),
     "tiktok_username": os.getenv("TIKTOK_USERNAME", "marupi_8989"),
-    # ニュースは広めに拾い、後段のGeminiで同名の無関係記事を除外する
+    # GoogleニュースRSSの検索クエリ
     "news_query": os.getenv("NEWS_QUERY", '"まるぴ" when:1d'),
 }
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-helium")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,6 +57,25 @@ def parse_dt_utc(value: Any) -> datetime | None:
 
 def fmt_jst(dt: datetime) -> str:
     return dt.astimezone(JST).strftime("%m/%d %H:%M")
+
+
+def resolve_redirect_url(url: str) -> str:
+    """Gemini Grounding の中継URLを実記事URLへ解決する（失敗時は元URLを返す）。"""
+    if not url or "grounding-api-redirect" not in url:
+        return url
+    try:
+        res = requests.get(
+            url,
+            allow_redirects=True,
+            timeout=8,
+            stream=True,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        final_url = res.url
+        res.close()
+        return final_url or url
+    except Exception:
+        return url
 
 
 # ==========================================
@@ -114,7 +134,94 @@ def fetch_google_news(since_utc: datetime) -> list[dict[str, str]]:
 
 
 # ==========================================
-# 3. X API v2（公式API・従量課金）
+# 3. Gemini Web検索（Grounding with Google Search）
+# ==========================================
+def fetch_gemini_web_search(since_utc: datetime) -> list[dict[str, str]]:
+    if not ENABLE_GEMINI_SEARCH:
+        logger.info("ENABLE_GEMINI_SEARCH=false のためGemini Web検索をスキップします。")
+        return []
+
+    api_key = os.environ["GEMINI_API_KEY"]
+    client = genai.Client(api_key=api_key)
+
+    now_jst = datetime.now(JST)
+    since_jst = since_utc.astimezone(JST)
+
+    prompt = f"""
+ゼロイチファミリア所属のタレント「まるぴ」さんに関して、以下の対象期間内に新しく公開されたネット記事・Webニュース・プレスリリース・テレビ/ラジオ/配信/イベント出演告知・雑誌掲載情報をGoogle検索で徹底的に調べてください。
+
+# 対象期間（JST）
+{since_jst.strftime('%Y年%m月%d日 %H:%M')} 〜 {now_jst.strftime('%Y年%m月%d日 %H:%M')}
+
+# 厳守ルール
+1. 上記対象期間内に公開された・更新されたと確認できる新着情報のみを抽出すること。
+2. 対象期間より前の古い記事、Wikipedia、単なるプロフィールページ、X/Instagram/TikTok/YouTubeの投稿そのものは含めないこと（SNS本体は別経路で取得済みのため）。
+3. 「まるぴ」と同名の別人物・店舗・別トピックは完全に除外すること。
+4. 対象期間内の該当情報が1件も見つからない場合は、必ず `NO_SEARCH_UPDATES` とだけ出力すること。
+5. 見つかった場合は、各項目ごとに「公開日時（分かる範囲）」「媒体名」「見出し・要点（放送日・イベント日などの具体情報を含む）」を簡潔な箇条書きでまとめること。
+"""
+
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.0,
+        ),
+    )
+
+    text = (response.text or "").strip()
+    if not text or "NO_SEARCH_UPDATES" in text:
+        logger.info("Gemini Web検索: 対象期間内の新着情報なし")
+        return []
+
+    # Groundingメタデータから実際の参照元URLとクエリを抽出
+    sources_lines: list[str] = []
+    seen_urls: set[str] = set()
+
+    if response.candidates:
+        meta = getattr(response.candidates[0], "grounding_metadata", None)
+        if meta:
+            queries = getattr(meta, "web_search_queries", None) or []
+            if queries:
+                logger.info("Gemini Web検索クエリ: %s", queries)
+
+            chunks = getattr(meta, "grounding_chunks", None) or []
+            for chunk in chunks:
+                web = getattr(chunk, "web", None)
+                if not web or not getattr(web, "uri", None):
+                    continue
+                resolved_url = resolve_redirect_url(web.uri)
+                if resolved_url in seen_urls:
+                    continue
+                seen_urls.add(resolved_url)
+                title = getattr(web, "title", "") or "記事リンク"
+                sources_lines.append(f"- {title}: {resolved_url}")
+                if len(sources_lines) >= 10:
+                    break
+
+    logger.info("Gemini Web検索: 参照元 %d件取得", len(sources_lines))
+
+    # 参照元URLが1件も紐づいていない回答は信頼性が低いため除外
+    if not sources_lines:
+        logger.info("Gemini Web検索: 参照元URLが取得できなかったためスキップします。")
+        return []
+
+    combined_text = text + "\n\n【検索で取得した参照元URL一覧】\n" + "\n".join(sources_lines)
+
+    return [
+        {
+            "source": "Gemini Web検索",
+            "published_jst": fmt_jst(now_jst),
+            "title": f"Web検索による新着ニュース・出演情報まとめ（参照元{len(sources_lines)}件）",
+            "text": combined_text,
+            "url": "",
+        }
+    ]
+
+
+# ==========================================
+# 4. X API v2（公式API・従量課金）
 # ==========================================
 def fetch_x(since_utc: datetime) -> list[dict[str, str]]:
     bearer_token = os.getenv("X_BEARER_TOKEN")
@@ -126,7 +233,6 @@ def fetch_x(since_utc: datetime) -> list[dict[str, str]]:
     user_id = TARGET_CONFIG["x_user_id"]
     username = TARGET_CONFIG["x_username"]
 
-    # ユーザーIDが未指定ならusernameから解決
     if not user_id:
         res_user = requests.get(
             f"https://api.x.com/2/users/by/username/{username}",
@@ -179,7 +285,7 @@ def fetch_x(since_utc: datetime) -> list[dict[str, str]]:
 
 
 # ==========================================
-# 4. Instagram（Apify: apify/instagram-scraper）
+# 5. Instagram（Apify: apify/instagram-scraper）
 # ==========================================
 def fetch_instagram(since_utc: datetime) -> list[dict[str, str]]:
     apify_token = os.getenv("APIFY_TOKEN")
@@ -193,7 +299,7 @@ def fetch_instagram(since_utc: datetime) -> list[dict[str, str]]:
     run_input = {
         "directUrls": [f"https://www.instagram.com/{username}/"],
         "resultsType": "posts",
-        "resultsLimit": 5, # コスト削減のため最新5件のみ取得
+        "resultsLimit": 5,
     }
     run = client.actor("apify/instagram-scraper").call(run_input=run_input)
     if not run:
@@ -219,7 +325,7 @@ def fetch_instagram(since_utc: datetime) -> list[dict[str, str]]:
 
 
 # ==========================================
-# 5. TikTok（Apify: clockworks/tiktok-profile-scraper）
+# 6. TikTok（Apify: clockworks/tiktok-profile-scraper）
 # ==========================================
 def fetch_tiktok(since_utc: datetime) -> list[dict[str, str]]:
     apify_token = os.getenv("APIFY_TOKEN")
@@ -232,7 +338,7 @@ def fetch_tiktok(since_utc: datetime) -> list[dict[str, str]]:
 
     run_input = {
         "profiles": [username],
-        "resultsPerPage": 5, # コスト削減のため最新5件のみ取得
+        "resultsPerPage": 5,
         "shouldDownloadVideos": False,
         "shouldDownloadCovers": False,
         "shouldDownloadSubtitles": False,
@@ -261,7 +367,7 @@ def fetch_tiktok(since_utc: datetime) -> list[dict[str, str]]:
 
 
 # ==========================================
-# 6. Geminiによるノイズ除去・重複統合・整形
+# 7. Geminiによるノイズ除去・重複統合・整形
 # ==========================================
 def summarize_with_gemini(
     items: list[dict[str, str]],
@@ -276,15 +382,15 @@ def summarize_with_gemini(
 直近{LOOKBACK_HOURS}時間に収集されたJSONデータを整理し、LINEで読みやすい日次ダイジェストを作成してください。
 
 # 厳守ルール
-1. ノイズ除去: ネットニュースの中に「ゼロイチファミリア所属のタレント・まるぴ」以外の同名人物・店舗・別トピックが混ざっている場合は完全に除外すること。
-2. 重複統合: 同じ話題（同一プレスリリースの転載記事など）は1件にまとめ、代表的なURLを1つだけ残すこと。
+1. ノイズ除去: ネットニュースやWeb検索結果の中に「ゼロイチファミリア所属のタレント・まるぴ」以外の同名人物・店舗・別トピック、あるいは直近{LOOKBACK_HOURS}時間より明らかに古い記事や単なるプロフィールページが混ざっている場合は完全に除外すること。
+2. 重複統合: 「Googleニュース」と「Gemini Web検索」で同じ話題・記事が重複している場合は1件にまとめ、最も分かりやすい要点と代表的なURL（実記事URLを優先）を1つだけ残すこと。また、すでにSNSセクションにある投稿と全く同じ内容のWeb検索結果も重複掲載しないこと。
 3. フォーマット: LINEはMarkdown非対応のため、`**` や `#` や `[テキスト](URL)` は使わず、絵文字・記号とそのままタップできる生URLで整理すること。
 4. 出力構成:
    - 先頭に日付ヘッダー（例: 📅 {now_jst.strftime('%Y/%m/%d')} まるぴ更新まとめ）
    - 「📱 SNS・YouTube更新」セクション（媒体名・時刻・1行要約・URL）
-   - 「📰 ネット記事・ニュース」セクション（記事要点・URL）
+   - 「📰 ネット記事・出演・イベント情報」セクション（媒体名・記事要点・URL）
    - 更新がないセクションは省略してよい
-5. ハルシネーション禁止: 入力JSONに含まれない情報やURLを絶対に創作しないこと。
+5. ハルシネーション禁止: 入力JSON（およびGemini Web検索の参照元URL一覧）に含まれない情報やURLを絶対に創作しないこと。
 6. 重要: ノイズ除去の結果、本人の更新も関連ニュースも【完全に0件】になった場合のみ、本文の代わりに `NO_RELEVANT_UPDATES` とだけ出力すること。
 """
 
@@ -306,23 +412,20 @@ def summarize_with_gemini(
     if text == "NO_RELEVANT_UPDATES" or not text:
         return None
 
-    # 取得失敗した媒体があれば末尾に小さく付記
     if failed_sources:
         text += f"\n\n⚠️ 一部取得失敗: {', '.join(failed_sources)}"
 
-    # ストーリーズ確認用の固定リンクを末尾に追加
     text += f"\n\n👀 IGストーリーズ確認\nhttps://www.instagram.com/{TARGET_CONFIG['instagram_username']}/"
     return text
 
 
 # ==========================================
-# 7. LINE Messaging API 送信（Push）
+# 8. LINE Messaging API 送信（Push）
 # ==========================================
 def send_line_push(message: str) -> None:
     token = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
     user_id = os.environ["LINE_USER_ID"]
 
-    # LINEの1メッセージ上限は5,000文字。余裕を持って4,500文字で分割（最大5通）
     chunk_size = 4500
     chunks = [message[i : i + chunk_size] for i in range(0, len(message), chunk_size)][:5]
 
@@ -358,6 +461,7 @@ def main() -> None:
     fetchers = [
         ("YouTube", fetch_youtube),
         ("Googleニュース", fetch_google_news),
+        ("Gemini Web検索", fetch_gemini_web_search),
         ("X", fetch_x),
         ("Instagram", fetch_instagram),
         ("TikTok", fetch_tiktok),
@@ -366,7 +470,6 @@ def main() -> None:
     all_items: list[dict[str, str]] = []
     failed_sources: list[str] = []
 
-    # 1つの媒体が落ちても他の媒体の通知は止めない
     for name, func in fetchers:
         try:
             all_items.extend(func(since_utc))
