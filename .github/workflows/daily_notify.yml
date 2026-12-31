@@ -38,5 +38,6 @@ jobs:
           # --- 動作カスタマイズ ---
           LOOKBACK_HOURS: "24"
           SEND_IF_EMPTY: "true" # 更新0件の日も通知したい場合は "true"、無通知なら "false"
-          GEMINI_MODEL: "gemini-3.5-flash-lite"
+          GEMINI_MODEL: "gemini-helium"
+          ENABLE_GEMINI_SEARCH: "true"
         run: python main.py
