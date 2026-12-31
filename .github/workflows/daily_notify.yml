@@ -3,9 +3,9 @@ name: Marupi Daily Digest
 on:
   schedule:
     # 毎日 JST 08:00（UTC 23:00）
-    - cron: "0 23 * * *"
+    - cron: "0 8 * * *"
     # 毎日 JST 20:00（UTC 11:00）
-    - cron: "0 11 * * *"
+    - cron: "0 20 * * *"
   workflow_dispatch:
 
 jobs:
