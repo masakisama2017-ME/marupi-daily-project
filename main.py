@@ -23,7 +23,7 @@ TARGET_CONFIG = {
     "name": "まるぴ（ゼロイチファミリア所属）",
     "youtube_channel_id": os.getenv("YOUTUBE_CHANNEL_ID", "UCqxBM_bCWuYIm13ZLN1eCBQ"),
     "x_username": os.getenv("X_USERNAME", "marupi_8989"),
-    "x_user_id": os.getenv("X_USER_ID", ""),  # 設定しておくと毎回ID解決のAPI消費を省ける
+    "x_user_id": os.getenv("X_USER_ID", ""), # 設定しておくと毎回ID解決のAPI消費を省ける
     "instagram_username": os.getenv("INSTAGRAM_USERNAME", "marupi_8989"),
     "tiktok_username": os.getenv("TIKTOK_USERNAME", "marupi_8989"),
     # ニュースは広めに拾い、後段のGeminiで同名の無関係記事を除外する
@@ -133,7 +133,9 @@ def fetch_x(since_utc: datetime) -> list[dict[str, str]]:
             headers=headers,
             timeout=20,
         )
-        res_user.raise_for_status()
+        if not res_user.ok:
+            logger.error("X API詳細エラー(ユーザー取得): %s %s", res_user.status_code, res_user.text)
+            res_user.raise_for_status()
         user_id = res_user.json()["data"]["id"]
         logger.info("XユーザーID解決完了（SecretsのX_USER_IDに設定するとAPI節約可）: %s", user_id)
 
@@ -152,7 +154,10 @@ def fetch_x(since_utc: datetime) -> list[dict[str, str]]:
         params=params,
         timeout=20,
     )
-    res.raise_for_status()
+    if not res.ok:
+        logger.error("X API詳細エラー(ポスト取得): %s %s", res.status_code, res.text)
+        res.raise_for_status()
+
     tweets = res.json().get("data", [])
 
     items: list[dict[str, str]] = []
@@ -188,9 +193,9 @@ def fetch_instagram(since_utc: datetime) -> list[dict[str, str]]:
     run_input = {
         "directUrls": [f"https://www.instagram.com/{username}/"],
         "resultsType": "posts",
-        "resultsLimit": 5,  # コスト削減のため最新5件のみ取得
+        "resultsLimit": 5, # コスト削減のため最新5件のみ取得
     }
-    run = client.actor("apify/instagram-scraper").call(run_input=run_input, timeout_secs=120)
+    run = client.actor("apify/instagram-scraper").call(run_input=run_input)
     if not run:
         return []
 
@@ -227,13 +232,13 @@ def fetch_tiktok(since_utc: datetime) -> list[dict[str, str]]:
 
     run_input = {
         "profiles": [username],
-        "resultsPerPage": 5,  # コスト削減のため最新5件のみ取得
+        "resultsPerPage": 5, # コスト削減のため最新5件のみ取得
         "shouldDownloadVideos": False,
         "shouldDownloadCovers": False,
         "shouldDownloadSubtitles": False,
         "shouldDownloadSlideshowImages": False,
     }
-    run = client.actor("clockworks/tiktok-profile-scraper").call(run_input=run_input, timeout_secs=120)
+    run = client.actor("clockworks/tiktok-profile-scraper").call(run_input=run_input)
     if not run:
         return []
 
